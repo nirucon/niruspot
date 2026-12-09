@@ -86,13 +86,15 @@ fn main() {
     };
     logger::init(args.verbosity);
     if let Some(secs) = args.test_tone {
-        std::process::exit(match sink::test_tone(args.backend, args.device.clone(), secs) {
-            Ok(()) => 0,
-            Err(e) => {
-                error!("test-tone: {e}");
-                EXIT_OTHER
-            }
-        });
+        std::process::exit(
+            match sink::test_tone(args.backend, args.device.clone(), secs) {
+                Ok(()) => 0,
+                Err(e) => {
+                    error!("test-tone: {e}");
+                    EXIT_OTHER
+                }
+            },
+        );
     }
     // Credentials, volume and lock files: owner only.
     unsafe {

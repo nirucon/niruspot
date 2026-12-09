@@ -121,13 +121,15 @@ pub fn test_tone(backend: Backend, device: Option<String>, secs: u64) -> Result<
     for _ in 0..secs * 10 {
         let mut v = Vec::with_capacity(chunk * NUM_CHANNELS as usize);
         for _ in 0..chunk {
-            let x = 0.2 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / SAMPLE_RATE as f64).sin();
+            let x =
+                0.2 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / SAMPLE_RATE as f64).sin();
             n += 1;
             for _ in 0..NUM_CHANNELS {
                 v.push(x);
             }
         }
-        out.write(AudioPacket::Samples(v), &mut conv).map_err(|e| e.to_string())?;
+        out.write(AudioPacket::Samples(v), &mut conv)
+            .map_err(|e| e.to_string())?;
     }
     out.stop().map_err(|e| e.to_string())?;
     println!("test-tone: ok");
