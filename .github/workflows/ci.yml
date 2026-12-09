@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libasound2-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: tests/cli-compat.sh target/release/niruspot
+      - run: tests/alsa-fallback.sh target/release/niruspot
+      - name: Size budget (stripped binary under 8 MB)
+        run: test "$(stat -c %s target/release/niruspot)" -lt 8000000
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: niruspot-ci-failure
+          path: target/release/niruspot
+          retention-days: 1
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libasound2-dev
+      - run: cargo build --locked

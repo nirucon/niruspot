@@ -1,0 +1,51 @@
+[package]
+name = "niruspot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "A lean Spotify Connect receiver for NPLAY, built on the librespot crates"
+license = "MIT"
+repository = "https://github.com/nirucon/niruspot"
+readme = "README.md"
+
+[features]
+default = ["alsa"]
+# ALSA as the fallback when no PulseAudio/PipeWire-pulse server answers.
+alsa = ["librespot-playback/alsa-backend"]
+
+[dependencies]
+librespot-core = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-connect = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots", "pulseaudio-backend"] }
+librespot-oauth = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+log = "0.4"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+libc = "0.2"
+sha1 = "0.10"
+
+# Small by default; the audio hot path (decrypt, decode, convert, volume)
+# keeps full optimisation.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.symphonia-core]
+opt-level = 3
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.release.package.symphonia-format-ogg]
+opt-level = 3
+[profile.release.package.librespot-playback]
+opt-level = 3
+[profile.release.package.librespot-audio]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.ctr]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

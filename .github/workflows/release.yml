@@ -1,0 +1,35 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # glibc build on the oldest supported runner, so the binary runs on every
+    # current Debian, Arch and Void (it links libpulse, libpulse-simple and
+    # libasound dynamically, like every desktop audio program).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libasound2-dev
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Identity
+        run: test "$(target/release/niruspot --version | awk '{print $2}')" = "${GITHUB_REF_NAME#v}"
+      - run: tests/cli-compat.sh target/release/niruspot
+      - run: |
+          cp target/release/niruspot niruspot
+          sha256sum niruspot > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          make_latest: true
+          files: |
+            niruspot
+            SHA256SUMS

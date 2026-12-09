@@ -1,0 +1,423 @@
+//! Command line: the subset of librespot's flags that NPLAY passes, plus a
+//! few that are useful by hand. Hand-rolled to keep the binary small.
+//!
+//! Accepted forms: `--flag value`, `--flag=value`, `-f value`. Flags that
+//! librespot has but NIRUSPOT does not need are refused with a clear message,
+//! except a few harmless ones that are accepted and ignored (listed in
+//! `IGNORED`), so an older NPLAY command line keeps working.
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verbosity {
+    Quiet,
+    Normal,
+    Verbose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// PulseAudio or PipeWire-pulse; falls back to ALSA when no server answers.
+    Pulse,
+    /// ALSA only.
+    Alsa,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Args {
+    pub name: String,
+    pub device_type: String,
+    pub bitrate: u16,
+    pub cache: Option<PathBuf>,
+    pub system_cache: Option<PathBuf>,
+    pub backend: Backend,
+    pub device: Option<String>,
+    /// 0..=100
+    pub initial_volume: Option<u16>,
+    pub verbosity: Verbosity,
+    pub enable_oauth: bool,
+    pub oauth_port: u16,
+    pub audio_cache: bool,
+    /// `--self-test TRACK`: play the first seconds of one track and exit.
+    pub self_test: Option<String>,
+    pub self_test_seconds: u64,
+    /// `--test-tone SECONDS`: play a 440 Hz tone through the output and exit.
+    pub test_tone: Option<u64>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Args {
+            name: "NIRUSPOT".into(),
+            device_type: "computer".into(),
+            bitrate: 320,
+            cache: None,
+            system_cache: None,
+            backend: Backend::Pulse,
+            device: None,
+            initial_volume: None,
+            verbosity: Verbosity::Normal,
+            enable_oauth: false,
+            oauth_port: 5588,
+            audio_cache: false,
+            self_test: None,
+            self_test_seconds: 8,
+            test_tone: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Run(Box<Args>),
+    Version,
+    Help,
+}
+
+/// Device types Spotify knows (librespot spelling).
+pub const DEVICE_TYPES: &[&str] = &[
+    "unknown",
+    "computer",
+    "tablet",
+    "smartphone",
+    "speaker",
+    "tv",
+    "avr",
+    "stb",
+    "audiodongle",
+    "gameconsole",
+    "castaudio",
+    "castvideo",
+    "automobile",
+    "smartwatch",
+    "chromebook",
+    "carthing",
+];
+
+/// librespot flags accepted and ignored: (long, short, takes a value).
+/// NIRUSPOT has no zeroconf discovery (nothing listens) and a fixed mixer.
+const IGNORED: &[(&str, &str, bool)] = &[
+    ("disable-discovery", "", false),
+    ("zeroconf-port", "z", true),
+    ("zeroconf-interface", "i", true),
+    ("zeroconf-backend", "", true),
+    ("mixer", "m", true),
+    ("autoplay", "A", true),
+    ("enable-volume-normalisation", "N", false),
+    ("disable-gapless", "", false),
+    ("cache-size-limit", "M", true),
+];
+
+pub const USAGE: &str = "\
+niruspot: a lean Spotify Connect receiver for NPLAY (built on librespot)
+
+Usage: niruspot [OPTIONS]
+
+  -n, --name NAME             device name shown in Spotify (default NIRUSPOT)
+  -d, --device-type TYPE      computer, speaker, ... (default computer)
+  -b, --bitrate 96|160|320    stream bitrate (default 320)
+  -c, --cache DIR             cache directory (credentials when no --system-cache)
+  -C, --system-cache DIR      credentials and volume (mode 0600 files)
+  -B, --backend pulseaudio|alsa
+                              audio output (default pulseaudio, ALSA fallback)
+  -D, --device NAME           output device (pulse sink or ALSA PCM)
+  -R, --initial-volume 0-100  volume at start
+  -j, --enable-oauth          sign in with OAuth when no credentials are cached
+                              (prints \"Browse to: URL\"; never opens a browser)
+  -K, --oauth-port PORT       local OAuth redirect port (default 5588)
+      --enable-audio-cache    keep downloaded audio under CACHE/files
+      --self-test TRACK       log in, play the first seconds of TRACK (a
+                              spotify:track: URI or link) without Spotify
+                              Connect, report and exit
+      --self-test-seconds N   how long the self-test plays (default 8)
+      --test-tone SECONDS     play a quiet 440 Hz tone through the audio output
+                              (no Spotify login) and exit
+  -q, --quiet                 warnings and errors only
+  -v, --verbose               debug log
+  -V, --version               print the version
+  -h, --help                  this help
+
+Exit status: 0 clean stop (SIGTERM, SIGINT), 2 usage, 3 not authorized or
+rejected by Spotify, 1 other errors. Spotify Premium is required.
+";
+
+fn spec(long: &str) -> Option<(&'static str, bool)> {
+    // (canonical long name, takes a value)
+    const FLAGS: &[(&str, &str, bool)] = &[
+        ("name", "n", true),
+        ("device-type", "d", true),
+        ("bitrate", "b", true),
+        ("cache", "c", true),
+        ("system-cache", "C", true),
+        ("backend", "B", true),
+        ("device", "D", true),
+        ("initial-volume", "R", true),
+        ("enable-oauth", "j", false),
+        ("oauth-port", "K", true),
+        ("enable-audio-cache", "", false),
+        ("disable-audio-cache", "G", false),
+        ("self-test", "", true),
+        ("self-test-seconds", "", true),
+        ("test-tone", "", true),
+        ("quiet", "q", false),
+        ("verbose", "v", false),
+        ("version", "V", false),
+        ("help", "h", false),
+    ];
+    FLAGS
+        .iter()
+        .chain(IGNORED.iter())
+        .find(|(l, s, _)| *l == long || (!s.is_empty() && *s == long))
+        .map(|(l, _, v)| (*l, *v))
+}
+
+pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Command, String> {
+    let mut a = Args::default();
+    let mut it = argv.into_iter();
+    while let Some(raw) = it.next() {
+        let (key, inline) = if let Some(rest) = raw.strip_prefix("--") {
+            match rest.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (rest.to_string(), None),
+            }
+        } else if let Some(rest) = raw.strip_prefix('-').filter(|r| r.len() == 1) {
+            (rest.to_string(), None)
+        } else {
+            return Err(format!("unexpected argument '{raw}'"));
+        };
+        let Some((long, takes)) = spec(&key) else {
+            return Err(format!("unknown option '{raw}' (see niruspot --help)"));
+        };
+        let value = if takes {
+            match inline {
+                Some(v) => Some(v),
+                None => Some(
+                    it.next()
+                        .ok_or_else(|| format!("option '--{long}' needs a value"))?,
+                ),
+            }
+        } else {
+            if inline.is_some() {
+                return Err(format!("option '--{long}' takes no value"));
+            }
+            None
+        };
+        let v = value.unwrap_or_default();
+        match long {
+            "name" => {
+                if v.trim().is_empty() {
+                    return Err("--name must not be empty".into());
+                }
+                a.name = v;
+            }
+            "device-type" => {
+                let t = v.to_ascii_lowercase();
+                if !DEVICE_TYPES.contains(&t.as_str()) {
+                    return Err(format!(
+                        "invalid --device-type '{v}' (one of {})",
+                        DEVICE_TYPES.join(", ")
+                    ));
+                }
+                a.device_type = t;
+            }
+            "bitrate" => {
+                a.bitrate = match v.as_str() {
+                    "96" => 96,
+                    "160" => 160,
+                    "320" => 320,
+                    _ => return Err(format!("invalid --bitrate '{v}' (96, 160 or 320)")),
+                }
+            }
+            "cache" => a.cache = Some(nonempty_path("cache", &v)?),
+            "system-cache" => a.system_cache = Some(nonempty_path("system-cache", &v)?),
+            "backend" => {
+                a.backend = match v.as_str() {
+                    "pulseaudio" | "pulse" | "pipewire" => Backend::Pulse,
+                    "alsa" => Backend::Alsa,
+                    _ => return Err(format!("unsupported --backend '{v}' (pulseaudio or alsa)")),
+                }
+            }
+            "device" => a.device = Some(v).filter(|d| !d.is_empty()),
+            "initial-volume" => match v.trim().parse::<u16>() {
+                Ok(n) if n <= 100 => a.initial_volume = Some(n),
+                _ => return Err(format!("invalid --initial-volume '{v}' (0 to 100)")),
+            },
+            "enable-oauth" => a.enable_oauth = true,
+            "oauth-port" => match v.parse::<u16>() {
+                Ok(p) if p != 0 => a.oauth_port = p,
+                _ => return Err(format!("invalid --oauth-port '{v}'")),
+            },
+            "self-test" => a.self_test = Some(v),
+            "self-test-seconds" => match v.parse::<u64>() {
+                Ok(n) if (1..=600).contains(&n) => a.self_test_seconds = n,
+                _ => return Err(format!("invalid --self-test-seconds '{v}' (1 to 600)")),
+            },
+            "test-tone" => match v.parse::<u64>() {
+                Ok(n) if (1..=60).contains(&n) => a.test_tone = Some(n),
+                _ => return Err(format!("invalid --test-tone '{v}' (1 to 60 seconds)")),
+            },
+            "enable-audio-cache" => a.audio_cache = true,
+            "disable-audio-cache" => a.audio_cache = false,
+            "quiet" => a.verbosity = Verbosity::Quiet,
+            "verbose" => a.verbosity = Verbosity::Verbose,
+            "version" => return Ok(Command::Version),
+            "help" => return Ok(Command::Help),
+            _ => {} // IGNORED
+        }
+    }
+    Ok(Command::Run(Box::new(a)))
+}
+
+fn nonempty_path(flag: &str, v: &str) -> Result<PathBuf, String> {
+    if v.is_empty() {
+        return Err(format!("--{flag} must not be empty"));
+    }
+    Ok(PathBuf::from(v))
+}
+
+/// Volume 0..=100 % to librespot's 0..=65535.
+pub fn volume_to_u16(pct: u16) -> u16 {
+    ((pct.min(100) as u32 * u16::MAX as u32) / 100) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(v: &[&str]) -> Result<Command, String> {
+        parse(v.iter().map(|s| s.to_string()))
+    }
+
+    fn run(v: &[&str]) -> Args {
+        match p(v).unwrap() {
+            Command::Run(a) => *a,
+            c => panic!("not run: {c:?}"),
+        }
+    }
+
+    /// The exact argv NPLAY 2.1 builds in src/spotify/local.rs spawn_locked.
+    #[test]
+    fn nplay_command_line() {
+        let a = run(&[
+            "--name",
+            "NPLAY",
+            "--device-type",
+            "computer",
+            "--bitrate",
+            "320",
+            "--cache",
+            "/h/.local/share/nplay/spotify-local/cache",
+            "--system-cache",
+            "/h/.local/share/nplay/spotify-local/system-cache",
+            "--backend",
+            "pulseaudio",
+            "--initial-volume",
+            "70",
+            "--quiet",
+        ]);
+        assert_eq!(a.name, "NPLAY");
+        assert_eq!(a.device_type, "computer");
+        assert_eq!(a.bitrate, 320);
+        assert_eq!(
+            a.system_cache.as_deref(),
+            Some(std::path::Path::new(
+                "/h/.local/share/nplay/spotify-local/system-cache"
+            ))
+        );
+        assert_eq!(a.backend, Backend::Pulse);
+        assert_eq!(a.initial_volume, Some(70));
+        assert_eq!(a.verbosity, Verbosity::Quiet);
+        assert!(!a.enable_oauth);
+    }
+
+    #[test]
+    fn nplay_oauth_command_line() {
+        let a = run(&[
+            "--name",
+            "NPLAY",
+            "--cache",
+            "/c",
+            "--system-cache",
+            "/s",
+            "--backend",
+            "alsa",
+            "--initial-volume",
+            "0",
+            "--quiet",
+            "--enable-oauth",
+        ]);
+        assert!(a.enable_oauth);
+        assert_eq!(a.backend, Backend::Alsa);
+        assert_eq!(a.initial_volume, Some(0));
+    }
+
+    #[test]
+    fn short_and_inline_forms() {
+        let a = run(&[
+            "-n",
+            "X",
+            "--bitrate=160",
+            "-R",
+            "100",
+            "-v",
+            "-j",
+            "-K",
+            "8898",
+        ]);
+        assert_eq!(a.name, "X");
+        assert_eq!(a.bitrate, 160);
+        assert_eq!(a.initial_volume, Some(100));
+        assert_eq!(a.verbosity, Verbosity::Verbose);
+        assert!(a.enable_oauth);
+        assert_eq!(a.oauth_port, 8898);
+    }
+
+    #[test]
+    fn version_and_help() {
+        assert_eq!(p(&["--version"]).unwrap(), Command::Version);
+        assert_eq!(p(&["-V"]).unwrap(), Command::Version);
+        assert_eq!(p(&["--help"]).unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn ignored_librespot_flags() {
+        let a = run(&[
+            "--disable-discovery",
+            "--mixer",
+            "softvol",
+            "--zeroconf-port=1234",
+        ]);
+        assert_eq!(a.name, "NIRUSPOT");
+    }
+
+    #[test]
+    fn errors_are_clear() {
+        assert!(p(&["--bitrate", "128"])
+            .unwrap_err()
+            .contains("96, 160 or 320"));
+        assert!(p(&["--initial-volume", "101"])
+            .unwrap_err()
+            .contains("0 to 100"));
+        assert!(p(&["--backend", "rodio"])
+            .unwrap_err()
+            .contains("pulseaudio or alsa"));
+        assert!(p(&["--device-type", "toaster"])
+            .unwrap_err()
+            .contains("device-type"));
+        assert!(p(&["--bogus"]).unwrap_err().contains("unknown option"));
+        assert!(p(&["--name"]).unwrap_err().contains("needs a value"));
+        assert!(p(&["--quiet=1"]).unwrap_err().contains("takes no value"));
+        assert!(p(&["stray"]).unwrap_err().contains("unexpected"));
+        assert!(p(&["--username", "x"])
+            .unwrap_err()
+            .contains("unknown option"));
+    }
+
+    #[test]
+    fn volume_scale() {
+        assert_eq!(volume_to_u16(0), 0);
+        assert_eq!(volume_to_u16(100), u16::MAX);
+        assert_eq!(volume_to_u16(50), 32767);
+        assert_eq!(volume_to_u16(250), u16::MAX);
+    }
+}
