@@ -126,6 +126,10 @@ tests/cli-compat.sh target/release/niruspot # NPLAY's argv, OAuth URL, offline
 tests/alsa-fallback.sh target/release/niruspot
 tests/null-sink.sh target/release/niruspot  # private PipeWire + null sink,
                                             # checks that audio arrived
+tests/e2e-niruamp.sh niruspot nplay niruamp # NIRUAMP -> NPLAY -> NIRUSPOT in a
+                                            # private Xvfb: engine found,
+                                            # AUTHORIZE opens the consent URL,
+                                            # no orphan after NPLAY stops
 ```
 
 `tests/null-sink.sh` runs its own PipeWire, pulse server and WirePlumber (all
