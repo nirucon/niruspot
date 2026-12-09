@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-12-09)
+
+- `--version` prints only `niruspot 0.1.1`. NIRUX checks the pinned version
+  as the last word of that line, so the 0.1.0 line (which ended in the
+  librespot version) kept NIRUSPOT out of the NIRUX 0.15.5 generation. The
+  librespot version is now in `--help` and the startup log.
+
 ## 0.1.0 (2026-12-09)
 
 - First release: a lean Spotify Connect receiver for NPLAY on the librespot

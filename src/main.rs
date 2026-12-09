@@ -75,7 +75,9 @@ fn main() {
     };
     let args = match cmd {
         Command::Version => {
-            println!("niruspot {VERSION} (librespot {LIBRESPOT_VERSION})");
+            // One line whose last word is the version: NIRUX checks the pinned
+            // version that way. The librespot version is in --help and the log.
+            println!("niruspot {VERSION}");
             return;
         }
         Command::Help => {
@@ -240,6 +242,7 @@ fn run(args: Args) -> Result<(), Fail> {
     } else {
         None
     };
+    info!("niruspot {VERSION} on librespot {LIBRESPOT_VERSION}");
     let cache = Cache::new(cred_dir.clone(), cred_dir.clone(), audio_dir, None)
         .map_err(|e| fail(EXIT_OTHER, format!("cannot use the cache: {e}")))?;
 

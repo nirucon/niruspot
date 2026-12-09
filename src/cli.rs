@@ -109,7 +109,7 @@ const IGNORED: &[(&str, &str, bool)] = &[
 ];
 
 pub const USAGE: &str = "\
-niruspot: a lean Spotify Connect receiver for NPLAY (built on librespot)
+niruspot: a lean Spotify Connect receiver for NPLAY (built on librespot 0.8.0)
 
 Usage: niruspot [OPTIONS]
 

@@ -68,5 +68,5 @@ fi
 # 5. Usage errors exit 2.
 set +e; "$BIN" --bitrate 128 >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" = 2 ] || fail "usage rc=$rc"
-"$BIN" --version | grep -Eq '^niruspot [0-9]+\.[0-9]+\.[0-9]+ \(librespot ' || fail "version line"
+"$BIN" --version | grep -Eqx 'niruspot [0-9]+\.[0-9]+\.[0-9]+' || fail "version line (NIRUX reads the last word)"
 echo "cli-compat: ok"
