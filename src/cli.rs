@@ -43,7 +43,41 @@ pub struct Args {
     pub self_test_seconds: u64,
     /// `--test-tone SECONDS`: play a 440 Hz tone through the output and exit.
     pub test_tone: Option<u64>,
+    /// Volume normalisation (on by default; `--disable-volume-normalisation`).
+    pub normalisation: bool,
+    pub normalisation_type: NormType,
+    pub normalisation_method: NormMethod,
+    /// dB, -10..=10.
+    pub normalisation_pregain: f64,
+    /// dBFS, -10..=0: where the dynamic limiter starts (method dynamic only).
+    pub normalisation_threshold: f64,
+    /// Close the Spotify connection after this long without playback
+    /// (seconds, 0 = never). SIGUSR1 wakes it.
+    pub idle_sleep: u64,
+    /// `--check-login`: log in once with the cached credentials and exit.
+    pub check_login: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormType {
+    /// Album gain while an album plays in order, else track gain.
+    Auto,
+    Track,
+    Album,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormMethod {
+    /// One gain per track, capped by the track's peak: never clips, no
+    /// extra processing per sample.
+    Basic,
+    /// The gain plus a soft limiter above the threshold (louder quiet
+    /// tracks, costs a little CPU while playing).
+    Dynamic,
+}
+
+/// Default sleep after this long without playback: 10 minutes.
+pub const IDLE_SLEEP_DEFAULT: u64 = 600;
 
 impl Default for Args {
     fn default() -> Self {
@@ -63,6 +97,13 @@ impl Default for Args {
             self_test: None,
             self_test_seconds: 8,
             test_tone: None,
+            normalisation: true,
+            normalisation_type: NormType::Auto,
+            normalisation_method: NormMethod::Basic,
+            normalisation_pregain: 0.0,
+            normalisation_threshold: -2.0,
+            idle_sleep: IDLE_SLEEP_DEFAULT,
+            check_login: false,
         }
     }
 }
@@ -103,8 +144,10 @@ const IGNORED: &[(&str, &str, bool)] = &[
     ("zeroconf-backend", "", true),
     ("mixer", "m", true),
     ("autoplay", "A", true),
-    ("enable-volume-normalisation", "N", false),
     ("disable-gapless", "", false),
+    ("normalisation-attack", "", true),
+    ("normalisation-release", "", true),
+    ("normalisation-knee", "", true),
     ("cache-size-limit", "M", true),
 ];
 
@@ -122,6 +165,26 @@ Usage: niruspot [OPTIONS]
                               audio output (default pulseaudio, ALSA fallback)
   -D, --device NAME           output device (pulse sink or ALSA PCM)
   -R, --initial-volume 0-100  volume at start
+  -N, --enable-volume-normalisation
+                              even out loudness between tracks (the default)
+      --disable-volume-normalisation
+                              play every track at its mastered level
+      --normalisation-gain-type auto|track|album
+                              auto (default): album gain while an album plays
+                              in order, track gain otherwise
+      --normalisation-method basic|dynamic
+                              basic (default): one gain per track, capped by
+                              its peak so it never clips; dynamic: a limiter
+                              above the threshold instead of the cap
+      --normalisation-pregain DB
+                              -10 to 10 dB added to Spotify's gain (default 0)
+      --normalisation-threshold DBFS
+                              -10 to 0, where the dynamic limiter starts
+                              (default -2)
+      --idle-sleep SECONDS    close the Spotify connection after this long
+                              without playback (default 600, 0 = never); the
+                              device leaves Spotify's list until SIGUSR1 wakes
+                              it (NPLAY does that when you press play)
   -j, --enable-oauth          sign in with OAuth when no credentials are cached
                               (prints \"Browse to: URL\"; never opens a browser)
   -K, --oauth-port PORT       local OAuth redirect port (default 5588)
@@ -132,6 +195,9 @@ Usage: niruspot [OPTIONS]
       --self-test-seconds N   how long the self-test plays (default 8)
       --test-tone SECONDS     play a quiet 440 Hz tone through the audio output
                               (no Spotify login) and exit
+      --check-login           log in once with the cached credentials (no
+                              Connect device, nothing written) and exit: 0 ok,
+                              3 rejected, 1 Spotify unreachable
   -q, --quiet                 warnings and errors only
   -v, --verbose               debug log
   -V, --version               print the version
@@ -159,6 +225,14 @@ fn spec(long: &str) -> Option<(&'static str, bool)> {
         ("self-test", "", true),
         ("self-test-seconds", "", true),
         ("test-tone", "", true),
+        ("enable-volume-normalisation", "N", false),
+        ("disable-volume-normalisation", "", false),
+        ("normalisation-gain-type", "", true),
+        ("normalisation-method", "", true),
+        ("normalisation-pregain", "", true),
+        ("normalisation-threshold", "", true),
+        ("idle-sleep", "", true),
+        ("check-login", "", false),
         ("quiet", "q", false),
         ("verbose", "v", false),
         ("version", "V", false),
@@ -256,6 +330,56 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Command, String>
                 Ok(n) if (1..=60).contains(&n) => a.test_tone = Some(n),
                 _ => return Err(format!("invalid --test-tone '{v}' (1 to 60 seconds)")),
             },
+            "enable-volume-normalisation" => a.normalisation = true,
+            "disable-volume-normalisation" => a.normalisation = false,
+            "normalisation-gain-type" => {
+                a.normalisation_type = match v.to_ascii_lowercase().as_str() {
+                    "auto" => NormType::Auto,
+                    "track" => NormType::Track,
+                    "album" => NormType::Album,
+                    _ => {
+                        return Err(format!(
+                            "invalid --normalisation-gain-type '{v}' (auto, track or album)"
+                        ))
+                    }
+                }
+            }
+            "normalisation-method" => {
+                a.normalisation_method = match v.to_ascii_lowercase().as_str() {
+                    "basic" => NormMethod::Basic,
+                    "dynamic" => NormMethod::Dynamic,
+                    _ => {
+                        return Err(format!(
+                            "invalid --normalisation-method '{v}' (basic or dynamic)"
+                        ))
+                    }
+                }
+            }
+            "normalisation-pregain" => match v.trim().parse::<f64>() {
+                Ok(n) if (-10.0..=10.0).contains(&n) => a.normalisation_pregain = n,
+                _ => {
+                    return Err(format!(
+                        "invalid --normalisation-pregain '{v}' (-10 to 10 dB)"
+                    ))
+                }
+            },
+            "normalisation-threshold" => match v.trim().parse::<f64>() {
+                Ok(n) if (-10.0..=0.0).contains(&n) => a.normalisation_threshold = n,
+                _ => {
+                    return Err(format!(
+                        "invalid --normalisation-threshold '{v}' (-10 to 0 dBFS)"
+                    ))
+                }
+            },
+            "idle-sleep" => match v.trim().parse::<u64>() {
+                Ok(n) if n <= 7 * 24 * 3600 => a.idle_sleep = n,
+                _ => {
+                    return Err(format!(
+                        "invalid --idle-sleep '{v}' (seconds, 0 = never)"
+                    ))
+                }
+            },
+            "check-login" => a.check_login = true,
             "enable-audio-cache" => a.audio_cache = true,
             "disable-audio-cache" => a.audio_cache = false,
             "quiet" => a.verbosity = Verbosity::Quiet,
@@ -411,6 +535,50 @@ mod tests {
         assert!(p(&["--username", "x"])
             .unwrap_err()
             .contains("unknown option"));
+    }
+
+    #[test]
+    fn normalisation_defaults_and_flags() {
+        let a = run(&[]);
+        assert!(a.normalisation);
+        assert_eq!(a.normalisation_type, NormType::Auto);
+        assert_eq!(a.normalisation_method, NormMethod::Basic);
+        assert_eq!(a.normalisation_pregain, 0.0);
+        assert_eq!(a.idle_sleep, IDLE_SLEEP_DEFAULT);
+        // librespot's spelling still works.
+        assert!(run(&["--enable-volume-normalisation"]).normalisation);
+        assert!(run(&["-N"]).normalisation);
+        let a = run(&[
+            "--disable-volume-normalisation",
+            "--normalisation-gain-type",
+            "album",
+            "--normalisation-method=dynamic",
+            "--normalisation-pregain",
+            "-3.5",
+            "--normalisation-threshold",
+            "-1",
+            "--idle-sleep",
+            "0",
+            "--normalisation-attack",
+            "5",
+        ]);
+        assert!(!a.normalisation);
+        assert_eq!(a.normalisation_type, NormType::Album);
+        assert_eq!(a.normalisation_method, NormMethod::Dynamic);
+        assert_eq!(a.normalisation_pregain, -3.5);
+        assert_eq!(a.normalisation_threshold, -1.0);
+        assert_eq!(a.idle_sleep, 0);
+        assert!(p(&["--normalisation-pregain", "11"])
+            .unwrap_err()
+            .contains("-10 to 10"));
+        assert!(p(&["--normalisation-gain-type", "loud"])
+            .unwrap_err()
+            .contains("auto, track or album"));
+        assert!(p(&["--normalisation-threshold", "1"])
+            .unwrap_err()
+            .contains("-10 to 0"));
+        assert!(p(&["--idle-sleep", "-1"]).unwrap_err().contains("0 = never"));
+        assert!(run(&["--check-login"]).check_login);
     }
 
     #[test]

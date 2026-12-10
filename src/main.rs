@@ -16,9 +16,11 @@ use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
 use librespot_core::error::ErrorKind;
 use librespot_core::{Error, Session, SessionConfig};
-use librespot_playback::config::{AudioFormat, Bitrate, PlayerConfig};
+use librespot_playback::config::{
+    AudioFormat, Bitrate, NormalisationMethod, NormalisationType, PlayerConfig,
+};
 use librespot_playback::mixer::{self, MixerConfig};
-use librespot_playback::player::Player;
+use librespot_playback::player::{Player, PlayerEvent};
 use log::{error, info, warn};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -230,6 +232,8 @@ fn run(args: Args) -> Result<(), Fail> {
         private_dir(d)?;
     }
     let _lock = match &cred_dir {
+        // A login check runs beside the receiver and writes nothing.
+        Some(_) if args.check_login => None,
         Some(d) => Some(single_instance(d)?),
         None => {
             warn!("no --cache/--system-cache: credentials are not kept");
@@ -256,7 +260,9 @@ fn run(args: Args) -> Result<(), Fail> {
             info!("using cached credentials");
             c
         }
-        None if args.enable_oauth => oauth(&session_config.client_id, args.oauth_port)?,
+        None if args.enable_oauth && !args.check_login => {
+            oauth(&session_config.client_id, args.oauth_port)?
+        }
         None => return Err(fail(EXIT_AUTH, NOT_AUTHORIZED)),
     };
     if args.enable_oauth && cache.credentials().is_some() {
@@ -289,13 +295,83 @@ fn run(args: Args) -> Result<(), Fail> {
         cache: Some(cache),
         cred_dir,
     };
-    let res = match engine.args.self_test.clone() {
-        Some(uri) => rt.block_on(engine.self_test(credentials, &uri)),
-        None => rt.block_on(engine.serve(credentials)),
+    let res = if engine.args.check_login {
+        rt.block_on(engine.check_login(credentials))
+    } else {
+        match engine.args.self_test.clone() {
+            Some(uri) => rt.block_on(engine.self_test(credentials, &uri)),
+            None => rt.block_on(engine.serve(credentials)),
+        }
     };
     // Do not wait for stray tasks (a hanging HTTP request) on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     res
+}
+
+/// The player settings: bitrate and volume normalisation.
+fn player_config(args: &Args) -> PlayerConfig {
+    let d = PlayerConfig::default();
+    PlayerConfig {
+        bitrate: Bitrate::from_str(&args.bitrate.to_string()).unwrap_or_default(),
+        normalisation: args.normalisation,
+        normalisation_type: match args.normalisation_type {
+            cli::NormType::Auto => NormalisationType::Auto,
+            cli::NormType::Track => NormalisationType::Track,
+            cli::NormType::Album => NormalisationType::Album,
+        },
+        normalisation_method: match args.normalisation_method {
+            cli::NormMethod::Basic => NormalisationMethod::Basic,
+            cli::NormMethod::Dynamic => NormalisationMethod::Dynamic,
+        },
+        normalisation_pregain_db: args.normalisation_pregain,
+        normalisation_threshold_dbfs: args.normalisation_threshold,
+        ..d
+    }
+}
+
+fn normalisation_line(args: &Args) -> String {
+    if !args.normalisation {
+        return "volume normalisation off".into();
+    }
+    format!(
+        "volume normalisation {:?}/{:?}, pregain {:+.1} dB",
+        args.normalisation_type, args.normalisation_method, args.normalisation_pregain
+    )
+    .to_lowercase()
+}
+
+/// While NIRUSPOT sleeps this file exists beside the credentials, so NPLAY
+/// knows to wake it (SIGUSR1) before it sends play.
+pub const ASLEEP_FILE: &str = "niruspot.asleep";
+
+fn mark_asleep(dir: Option<&Path>, asleep: bool) {
+    if let Some(d) = dir {
+        let p = d.join(ASLEEP_FILE);
+        if asleep {
+            let _ = std::fs::write(&p, format!("{}\n", std::process::id()));
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Whether playback is going on, from the player's events. Anything but
+/// playing counts as idle; every event restarts the idle clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Playing,
+    Idle,
+}
+
+fn activity_after(ev: &PlayerEvent, before: Activity) -> Activity {
+    match ev {
+        PlayerEvent::Playing { .. } => Activity::Playing,
+        PlayerEvent::Paused { .. }
+        | PlayerEvent::Stopped { .. }
+        | PlayerEvent::Unavailable { .. } => Activity::Idle,
+        // Loading, seeking, track changes, volume: the state stays.
+        _ => before,
+    }
 }
 
 /// `spotify:track:ID`, an open.spotify.com track link or a bare base62 id.
@@ -350,11 +426,15 @@ impl Engine {
         )
         .map_err(|e| fail(EXIT_OTHER, format!("mixer: {e}")))?;
 
-        let bitrate = Bitrate::from_str(&self.args.bitrate.to_string()).unwrap_or_default();
-        let player_config = PlayerConfig {
-            bitrate,
-            ..PlayerConfig::default()
+        let mut sigusr1 =
+            signal(SignalKind::user_defined1()).map_err(|e| fail(EXIT_OTHER, e.to_string()))?;
+        let player_config = player_config(&self.args);
+        info!("{}", normalisation_line(&self.args));
+        let idle_sleep = match self.args.idle_sleep {
+            0 => None,
+            n => Some(Duration::from_secs(n)),
         };
+        mark_asleep(self.cred_dir.as_deref(), false);
         let backend = self.args.backend;
         let device = self.args.device.clone();
         // Fail fast on a build without the requested backend.
@@ -374,6 +454,9 @@ impl Engine {
             },
         );
 
+        // Player events: idle tracking, and the channel closes when the
+        // player thread dies (no polling for that).
+        let mut events = player.get_player_event_channel();
         let mut backoff = Backoff::new();
         let mut first = true;
         loop {
@@ -386,8 +469,14 @@ impl Engine {
             if let Some(c) = self.cache.as_ref().and_then(Cache::credentials) {
                 credentials = c;
             }
+            // Spirc sets the mixer to its initial volume: after a reconnect
+            // or a nap that is the volume the user had.
+            let mut connect_config = self.connect_config.clone();
+            if !first {
+                connect_config.initial_volume = mixer.volume();
+            }
             let connect = Spirc::new(
-                self.connect_config.clone(),
+                connect_config,
                 session.clone(),
                 credentials.clone(),
                 player.clone(),
@@ -437,14 +526,35 @@ impl Engine {
                 Stop,
                 Lost,
                 PlayerDied,
+                Sleep,
             }
+            // A fresh connection starts idle: nothing plays until Spotify
+            // says so.
+            let mut activity = Activity::Idle;
+            let mut idle_since = Instant::now();
             let why = loop {
+                let nap = async {
+                    match (idle_sleep, activity) {
+                        (Some(d), Activity::Idle) => {
+                            tokio::time::sleep_until((idle_since + d).into()).await
+                        }
+                        _ => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     _ = &mut task => break Why::Lost,
                     _ = sigterm.recv() => break Why::Stop,
                     _ = sigint.recv() => break Why::Stop,
                     _ = sighup.recv() => info!("SIGHUP ignored (use SIGTERM to stop)"),
-                    _ = player_gone(&player) => break Why::PlayerDied,
+                    _ = sigusr1.recv() => {}
+                    ev = events.recv() => match ev {
+                        Some(ev) => {
+                            activity = activity_after(&ev, activity);
+                            idle_since = Instant::now();
+                        }
+                        None => break Why::PlayerDied,
+                    },
+                    _ = nap => break Why::Sleep,
                 }
             };
             match why {
@@ -461,6 +571,34 @@ impl Engine {
                 Why::PlayerDied => {
                     let _ = spirc.shutdown();
                     return Err(fail(EXIT_OTHER, "the audio player stopped unexpectedly"));
+                }
+                Why::Sleep => {
+                    // Leave Spotify like at a stop; the audio output is
+                    // already closed (librespot stops the sink on pause).
+                    let _ = spirc.shutdown();
+                    let _ = tokio::time::timeout(Duration::from_millis(1500), &mut task).await;
+                    player.stop();
+                    session.shutdown();
+                    drop(task);
+                    mark_asleep(self.cred_dir.as_deref(), true);
+                    info!(
+                        "asleep: no playback for {} s, Spotify connection closed · SIGUSR1 (play in NPLAY) wakes it",
+                        idle_sleep.map(|d| d.as_secs()).unwrap_or(0)
+                    );
+                    let woke = tokio::select! {
+                        _ = sigusr1.recv() => true,
+                        _ = sigterm.recv() => false,
+                        _ = sigint.recv() => false,
+                    };
+                    mark_asleep(self.cred_dir.as_deref(), false);
+                    if !woke {
+                        info!("stopping");
+                        return Ok(());
+                    }
+                    info!("waking: connecting to Spotify");
+                    backoff.reset();
+                    // Drop player events from before the nap.
+                    while events.try_recv().is_ok() {}
                 }
                 Why::Lost => {
                     if started.elapsed() > Duration::from_secs(60) {
@@ -483,11 +621,41 @@ impl Engine {
         }
     }
 
+    /// `--check-login`: one login with the cached credentials under this
+    /// device id; no Connect device appears, nothing is written.
+    async fn check_login(self, credentials: Credentials) -> Result<(), Fail> {
+        let session = Session::new(self.session_config.clone(), None);
+        let t0 = Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(20),
+            session.connect(credentials, false),
+        )
+        .await;
+        let res = match r {
+            Err(_) => Err(fail(EXIT_OTHER, "check-login: Spotify did not answer within 20 s")),
+            Ok(Err(e)) => Err(match auth_failure(&e) {
+                Some(m) => fail(EXIT_AUTH, format!("check-login: {m}")),
+                None => fail(EXIT_OTHER, format!("check-login: cannot reach Spotify ({e})")),
+            }),
+            Ok(Ok(())) => {
+                println!(
+                    "check-login: ok ({} ms, device id {}…)",
+                    t0.elapsed().as_millis(),
+                    &self.session_config.device_id[..8]
+                );
+                Ok(())
+            }
+        };
+        if !session.is_invalid() {
+            session.shutdown();
+        }
+        res
+    }
+
     /// `--self-test TRACK`: log in, play the first seconds of one track
     /// through the normal output (no Spotify Connect, so no other device is
     /// taken over), report and exit.
     async fn self_test(self, credentials: Credentials, track: &str) -> Result<(), Fail> {
-        use librespot_playback::player::PlayerEvent;
         let uri = track_uri(track)
             .ok_or_else(|| fail(EXIT_USAGE, format!("--self-test: not a track: {track}")))?;
         let secs = self.args.self_test_seconds;
@@ -506,10 +674,8 @@ impl Engine {
         mixer.set_volume(self.connect_config.initial_volume);
         let backend = self.args.backend;
         let device = self.args.device.clone();
-        let player_config = PlayerConfig {
-            bitrate: Bitrate::from_str(&self.args.bitrate.to_string()).unwrap_or_default(),
-            ..PlayerConfig::default()
-        };
+        let player_config = player_config(&self.args);
+        println!("self-test: {}", normalisation_line(&self.args));
         let player = Player::new(
             player_config,
             session.clone(),
@@ -578,17 +744,6 @@ impl Engine {
     }
 }
 
-/// Resolves when librespot's player thread has died. The player has no
-/// event for this, so it is checked rarely (every 30 s, one wakeup).
-async fn player_gone(player: &Player) {
-    loop {
-        if player.is_invalid() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +768,63 @@ mod tests {
             want
         );
         assert!(track_uri("spotify:album:nope!").is_none());
+    }
+
+    #[test]
+    fn only_playing_keeps_it_awake() {
+        use librespot_core::SpotifyUri;
+        let uri = track_uri("4uLU6hMCjMI75M1A2tKUQC").unwrap();
+        let playing = PlayerEvent::Playing {
+            play_request_id: 1,
+            track_id: uri.clone(),
+            position_ms: 0,
+        };
+        let paused = PlayerEvent::Paused {
+            play_request_id: 1,
+            track_id: uri.clone(),
+            position_ms: 10,
+        };
+        let stopped = PlayerEvent::Stopped {
+            play_request_id: 1,
+            track_id: uri.clone(),
+        };
+        let volume = PlayerEvent::VolumeChanged { volume: 1 };
+        let _: Option<SpotifyUri> = None;
+        assert_eq!(activity_after(&playing, Activity::Idle), Activity::Playing);
+        assert_eq!(activity_after(&volume, Activity::Playing), Activity::Playing);
+        assert_eq!(activity_after(&paused, Activity::Playing), Activity::Idle);
+        assert_eq!(activity_after(&volume, Activity::Idle), Activity::Idle);
+        assert_eq!(activity_after(&stopped, Activity::Playing), Activity::Idle);
+    }
+
+    #[test]
+    fn normalisation_reaches_the_player() {
+        let a = match cli::parse(Vec::<String>::new()).unwrap() {
+            Command::Run(a) => *a,
+            _ => unreachable!(),
+        };
+        let c = player_config(&a);
+        assert!(c.normalisation);
+        assert_eq!(c.normalisation_type, NormalisationType::Auto);
+        assert_eq!(c.normalisation_method, NormalisationMethod::Basic);
+        assert_eq!(c.normalisation_pregain_db, 0.0);
+        assert_eq!(normalisation_line(&a), "volume normalisation auto/basic, pregain +0.0 db");
+        let off = Args {
+            normalisation: false,
+            ..a
+        };
+        assert!(!player_config(&off).normalisation);
+    }
+
+    #[test]
+    fn asleep_marker() {
+        let d = std::env::temp_dir().join(format!("niruspot-asleep-{}", std::process::id()));
+        private_dir(&d).unwrap();
+        mark_asleep(Some(&d), true);
+        assert!(d.join(ASLEEP_FILE).exists());
+        mark_asleep(Some(&d), false);
+        assert!(!d.join(ASLEEP_FILE).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
