@@ -88,6 +88,11 @@ fn main() {
         }
         Command::Run(a) => *a,
     };
+    // NPLAY wakes a sleeping receiver with SIGUSR1; until the receiver
+    // listens for it (and in the diagnostic modes) it must not kill.
+    unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    }
     logger::init(args.verbosity);
     if let Some(secs) = args.test_tone {
         std::process::exit(
@@ -626,16 +631,19 @@ impl Engine {
     async fn check_login(self, credentials: Credentials) -> Result<(), Fail> {
         let session = Session::new(self.session_config.clone(), None);
         let t0 = Instant::now();
-        let r = tokio::time::timeout(
-            Duration::from_secs(20),
-            session.connect(credentials, false),
-        )
-        .await;
+        let r = tokio::time::timeout(Duration::from_secs(20), session.connect(credentials, false))
+            .await;
         let res = match r {
-            Err(_) => Err(fail(EXIT_OTHER, "check-login: Spotify did not answer within 20 s")),
+            Err(_) => Err(fail(
+                EXIT_OTHER,
+                "check-login: Spotify did not answer within 20 s",
+            )),
             Ok(Err(e)) => Err(match auth_failure(&e) {
                 Some(m) => fail(EXIT_AUTH, format!("check-login: {m}")),
-                None => fail(EXIT_OTHER, format!("check-login: cannot reach Spotify ({e})")),
+                None => fail(
+                    EXIT_OTHER,
+                    format!("check-login: cannot reach Spotify ({e})"),
+                ),
             }),
             Ok(Ok(())) => {
                 println!(
@@ -791,7 +799,10 @@ mod tests {
         let volume = PlayerEvent::VolumeChanged { volume: 1 };
         let _: Option<SpotifyUri> = None;
         assert_eq!(activity_after(&playing, Activity::Idle), Activity::Playing);
-        assert_eq!(activity_after(&volume, Activity::Playing), Activity::Playing);
+        assert_eq!(
+            activity_after(&volume, Activity::Playing),
+            Activity::Playing
+        );
         assert_eq!(activity_after(&paused, Activity::Playing), Activity::Idle);
         assert_eq!(activity_after(&volume, Activity::Idle), Activity::Idle);
         assert_eq!(activity_after(&stopped, Activity::Playing), Activity::Idle);
@@ -808,7 +819,10 @@ mod tests {
         assert_eq!(c.normalisation_type, NormalisationType::Auto);
         assert_eq!(c.normalisation_method, NormalisationMethod::Basic);
         assert_eq!(c.normalisation_pregain_db, 0.0);
-        assert_eq!(normalisation_line(&a), "volume normalisation auto/basic, pregain +0.0 db");
+        assert_eq!(
+            normalisation_line(&a),
+            "volume normalisation auto/basic, pregain +0.0 db"
+        );
         let off = Args {
             normalisation: false,
             ..a

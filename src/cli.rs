@@ -373,11 +373,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Command, String>
             },
             "idle-sleep" => match v.trim().parse::<u64>() {
                 Ok(n) if n <= 7 * 24 * 3600 => a.idle_sleep = n,
-                _ => {
-                    return Err(format!(
-                        "invalid --idle-sleep '{v}' (seconds, 0 = never)"
-                    ))
-                }
+                _ => return Err(format!("invalid --idle-sleep '{v}' (seconds, 0 = never)")),
             },
             "check-login" => a.check_login = true,
             "enable-audio-cache" => a.audio_cache = true,
@@ -577,7 +573,9 @@ mod tests {
         assert!(p(&["--normalisation-threshold", "1"])
             .unwrap_err()
             .contains("-10 to 0"));
-        assert!(p(&["--idle-sleep", "-1"]).unwrap_err().contains("0 = never"));
+        assert!(p(&["--idle-sleep", "-1"])
+            .unwrap_err()
+            .contains("0 = never"));
         assert!(run(&["--check-login"]).check_login);
     }
 

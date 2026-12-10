@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0 (2026-12-10)
+
+- Volume normalisation is on by default: Spotify's loudness data evens out
+  the level between tracks. `auto` uses album gain while an album plays in
+  order and track gain otherwise; the default method `basic` applies one gain
+  per track capped by the track's peak, so a loud master is never pushed into
+  clipping and nothing extra runs per sample. Flags (librespot spelling):
+  `--enable-volume-normalisation`, `--disable-volume-normalisation`,
+  `--normalisation-gain-type auto|track|album`, `--normalisation-method
+  basic|dynamic`, `--normalisation-pregain DB` (-10 to 10, default 0),
+  `--normalisation-threshold DBFS` (dynamic only). Before 0.2.0
+  `--enable-volume-normalisation` was accepted and ignored.
+- Sleep after a long pause: after `--idle-sleep SECONDS` (default 600, 0 =
+  never) without playback NIRUSPOT leaves Spotify (the device disappears from
+  Spotify's device list), closes its connection and waits on signals only:
+  no network traffic, no timers, no wakeups. `niruspot.asleep` (the pid)
+  sits beside the credentials while it sleeps; SIGUSR1 wakes it and it
+  reconnects with the cached login in about a second, with the volume it had.
+  NPLAY 2.2 sends that signal when you press play. SIGUSR1 never stops
+  NIRUSPOT.
+- The audio output is closed while paused (PipeWire/PulseAudio can suspend
+  the device); as before, it opens again on play.
+- The 30 s check for a dead player thread is gone: the player's event
+  channel closing says so, without a wakeup.
+- After a reconnect the volume stays where it was (it went back to the
+  start volume before).
+- `--check-login`: one sign-in with the cached login under this device name
+  and exit (0 ok, 3 refused, 1 unreachable); no Connect device appears and
+  nothing is written. NPLAY's `--share-spotify-login` uses it to check a
+  shared login on the other machine before keeping it.
+
 ## 0.1.1 (2026-12-09)
 
 - `--version` prints only `niruspot 0.1.1`. NIRUX checks the pinned version

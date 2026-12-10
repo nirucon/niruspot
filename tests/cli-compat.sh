@@ -45,6 +45,10 @@ if unshare -rn true 2>/dev/null; then
   # 4. A second receiver for the same cache is refused.
   set +e; "$BIN" "${NPLAY_ARGS[@]}" >"$SB/log2" 2>&1; rc=$?; set -e
   [ "$rc" = 1 ] && grep -q "another niruspot is already running" "$SB/log2" || fail "second instance: rc=$rc"
+  # 4b. SIGUSR1 (NPLAY's wake) never kills a receiver that is not asleep.
+  kill -USR1 "$pid"; sleep 0.3
+  kill -0 "$pid" 2>/dev/null || fail "SIGUSR1 killed the receiver"
+  grep -q "volume normalisation auto/basic, pregain +0.0 db" "$SB/log" || fail "normalisation not on by default"
   t0=$(date +%s%N); kill -TERM "$pid"; wait "$pid"; rc=$?
   ms=$(( ($(date +%s%N) - t0) / 1000000 ))
   [ "$rc" = 0 ] || fail "SIGTERM exit $rc"
@@ -61,9 +65,35 @@ if unshare -rn true 2>/dev/null; then
   [ -s "$S/credentials.json" ] || fail "cached credentials removed"
   kill -TERM "$pid"; wait "$pid" || fail "SIGTERM exit"
   echo "restart reuses cached credentials (no OAuth): ok"
+  # 3c. --check-login offline: exit 1 (unreachable), beside a running
+  #     receiver (no lock), nothing written, no credential content printed.
+  unshare -rn "$BIN" "${NPLAY_ARGS[@]/--quiet/-v}" >"$SB/log" 2>&1 &
+  pid=$!
+  for _ in $(seq 100); do grep -q "retrying in" "$SB/log" && break; sleep 0.1; done
+  sum=$(sha256sum "$S/credentials.json")
+  set +e; unshare -rn "$BIN" --system-cache "$S" --name "NIRUSPOT check" --check-login >"$SB/log2" 2>&1; rc=$?; set -e
+  [ "$rc" = 1 ] || fail "check-login offline rc=$rc (want 1)"
+  grep -q "check-login: cannot reach Spotify\|did not answer" "$SB/log2" || fail "check-login: no clear line"
+  [ "$(sha256sum "$S/credentials.json")" = "$sum" ] || fail "check-login changed credentials.json"
+  grep -q "auth_data\|eA==" "$SB/log2" && fail "credential content in the check-login output"
+  kill -TERM "$pid"; wait "$pid" || fail "SIGTERM exit"
+  echo "check-login offline: ok"
+  # 3d. Flags NPLAY passes for normalisation and sleep are accepted.
+  unshare -rn "$BIN" "${NPLAY_ARGS[@]/--quiet/-v}" --enable-volume-normalisation \
+    --normalisation-gain-type track --normalisation-pregain -2 --idle-sleep 60 >"$SB/log" 2>&1 &
+  pid=$!
+  for _ in $(seq 100); do grep -q "retrying in" "$SB/log" && break; sleep 0.1; done
+  grep -q "volume normalisation track/basic, pregain -2.0 db" "$SB/log" || fail "normalisation flags not applied"
+  kill -TERM "$pid"; wait "$pid" || fail "SIGTERM exit"
+  echo "normalisation flags: ok"
 else
   echo "SKIP offline test: unshare -rn not permitted"
 fi
+
+# 4c. --check-login without credentials: exit 3, never OAuth.
+set +e; "$BIN" --system-cache "$SB/empty" --check-login --enable-oauth >"$SB/log" 2>&1; rc=$?; set -e
+[ "$rc" = 3 ] || fail "check-login without credentials rc=$rc (want 3)"
+grep -q "Browse to:" "$SB/log" && fail "check-login started OAuth"
 
 # 5. Usage errors exit 2.
 set +e; "$BIN" --bitrate 128 >/dev/null 2>&1; rc=$?; set -e

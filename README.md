@@ -14,6 +14,11 @@ One small program, `niruspot`, that:
   drop-in for `librespot` (NPLAY 2.1.1 and later prefer it);
 - keeps nothing open to the network: no zeroconf discovery, no listening port
   (a 127.0.0.1 listener exists only while you authorize it once);
+- evens out the loudness between tracks (volume normalisation, on by
+  default) without ever clipping a loud master;
+- sleeps after a long pause: it leaves Spotify and waits without any network
+  traffic or wakeups until NPLAY wakes it at the next play, and it closes the
+  audio output whenever it is paused, so PipeWire can suspend the device;
 - reconnects by itself when Spotify drops the connection (1, 2, 4 ... 60 s
   backoff) and stops cleanly on SIGTERM, leaving Spotify at once so no device
   lingers and no audio plays twice;
@@ -50,11 +55,17 @@ NPLAY starts `niruspot` (or `librespot` when NIRUSPOT is absent, or when
 `spotify_local_engine = librespot`) with:
 
 ```
-niruspot --name NPLAY --device-type computer --bitrate 320 \
+niruspot --name "NPLAY othala" --device-type computer --bitrate 320 \
   --cache ~/.local/share/nplay/spotify-local/cache \
   --system-cache ~/.local/share/nplay/spotify-local/system-cache \
-  --backend pulseaudio --initial-volume 70 --quiet
+  --backend pulseaudio --initial-volume 70 --quiet \
+  --enable-volume-normalisation --normalisation-gain-type auto \
+  --normalisation-pregain 0 --idle-sleep 600
 ```
+
+(NPLAY 2.2 names the device after the machine, so every machine is its own
+Spotify Connect device and a NIRULINK handoff can move playback between
+them.)
 
 and controls playback through the Spotify Web API. The first time, NPLAY's
 Spotify → Local playback → AUTHORIZE adds `--enable-oauth`: NIRUSPOT prints
@@ -62,7 +73,7 @@ Spotify → Local playback → AUTHORIZE adds `--enable-oauth`: NIRUSPOT prints
 and after your consent the reusable credentials are cached in
 `system-cache/credentials.json` (0600). Credentials that librespot cached there
 before keep working unchanged, and the device id is the same as librespot's
-(SHA-1 of the name), so Spotify sees one device.
+(SHA-1 of the name), so Spotify sees one device per name.
 
 ## Command line
 
@@ -76,26 +87,78 @@ before keep working unchanged, and the device id is the same as librespot's
                             audio output (default pulseaudio, ALSA fallback)
 -D, --device NAME           output device (pulse sink or ALSA PCM)
 -R, --initial-volume 0-100  volume at start
+-N, --enable-volume-normalisation   (the default)
+    --disable-volume-normalisation
+    --normalisation-gain-type auto|track|album   (default auto)
+    --normalisation-method basic|dynamic         (default basic)
+    --normalisation-pregain DB                   (-10 to 10, default 0)
+    --normalisation-threshold DBFS               (dynamic only, default -2)
+    --idle-sleep SECONDS        sleep after this long without playback
+                                (default 600, 0 = never); SIGUSR1 wakes it
 -j, --enable-oauth          sign in with OAuth when no credentials are cached
 -K, --oauth-port PORT       local OAuth redirect port (default 5588)
     --enable-audio-cache    keep downloaded audio under CACHE/files
     --self-test TRACK       log in, play the first seconds of TRACK without
                             Spotify Connect (no other device is taken over)
     --test-tone SECONDS     play a quiet 440 Hz tone (no Spotify login)
+    --check-login           sign in once with the cached login (no Connect
+                            device, nothing written) and exit 0, 3 or 1
 -q, --quiet / -v, --verbose
 -V, --version / -h, --help
 ```
 
 Some librespot flags are accepted and ignored so older command lines keep
 working: `--disable-discovery`, `--zeroconf-port`, `--zeroconf-interface`,
-`--zeroconf-backend`, `--mixer`, `--autoplay`, `--enable-volume-normalisation`,
-`--disable-gapless`, `--cache-size-limit`. Anything else is refused with a
+`--zeroconf-backend`, `--mixer`, `--autoplay`, `--disable-gapless`,
+`--cache-size-limit`, `--normalisation-attack`, `--normalisation-release`,
+`--normalisation-knee`. Anything else is refused with a
 clear message (exit 2). The audio cache is off by default: tracks stream and
 nothing grows on disk.
 
 Exit status: 0 clean stop (SIGTERM, SIGINT), 1 other errors, 2 usage,
 3 Spotify needs a new authorization (no or rejected credentials, or no
 Premium).
+
+## Volume normalisation
+
+Spotify ships loudness data with every track. NIRUSPOT uses it by default, so
+a quiet folk record and a loud modern master play at about the same level:
+
+- `--normalisation-gain-type auto` (default) uses the album gain while an
+  album plays in order, so the album keeps its own dynamics between songs,
+  and the track gain for playlists, shuffle and radio. `track` and `album`
+  force one of them.
+- `--normalisation-method basic` (default) applies one gain per track and
+  caps it by the track's peak: a track is never raised into clipping, and
+  nothing extra runs per sample. `dynamic` lets the gain go higher and runs a
+  soft limiter above `--normalisation-threshold` (default -2 dBFS) instead.
+- `--normalisation-pregain` adds -10 to 10 dB to Spotify's gain (default 0,
+  Spotify's "normal" level). With `basic` a higher pregain still never clips.
+
+NPLAY turns it on and off with its own `normalization` setting (the same
+switch as for local files) and passes `normalization_mode` and
+`spotify_normalization_pregain`.
+
+## Sleeping when nothing plays
+
+A Spotify Connect device has to keep a connection to Spotify open to be
+seen by other apps, and that means a little network traffic and a few
+wakeups a minute even while paused. NIRUSPOT therefore sleeps after a long
+pause: after `--idle-sleep` seconds without playback (NPLAY's
+`spotify_local_sleep_after`, 10 minutes by default) it leaves Spotify,
+closes the connection and then only waits for signals: no traffic, no
+timers, zero wakeups. While it sleeps `niruspot.asleep` (its pid) sits in the
+credentials folder, and the device is not in Spotify's device list.
+
+SIGUSR1 wakes it: it reconnects with the cached login in about a second and
+the device is back, with the volume it had. NPLAY does that by itself when
+you press play (or seek, change the volume and so on), so nothing changes in
+use. From a phone you only see the device while it is awake; set
+`--idle-sleep 0` (NPLAY: `spotify_local_sleep_after = 0`) to keep it
+reachable at all times.
+
+The audio output is closed whenever playback pauses (also before the sleep),
+so PipeWire or PulseAudio can suspend the sound card.
 
 ## Diagnostics
 
@@ -104,6 +167,11 @@ niruspot --test-tone 2                     # is the audio output working?
 niruspot --system-cache ~/.local/share/nplay/spotify-local/system-cache \
   --self-test spotify:track:4uLU6hMCjMI75M1A2tKUQC   # login + real playback
 ```
+
+`--check-login` signs in once with the cached login under the given
+`--name` (another device id) and exits: 0 ok, 3 refused, 1 Spotify
+unreachable. It writes nothing and no device appears in Spotify. NPLAY's
+`--share-spotify-login` runs it on the other machine.
 
 NPLAY writes the engine log to `~/.local/state/nplay/librespot.log` (the file
 name is kept from earlier versions) and shows it under Spotify → Local
