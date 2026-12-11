@@ -6,8 +6,12 @@
 //! `--enable-oauth`), files created 0600/0700, credentials never logged.
 
 mod cli;
+mod clicks;
+mod clock;
 mod logger;
+mod pulse;
 mod sink;
+mod status;
 
 use cli::{Args, Command};
 use librespot_connect::{ConnectConfig, Spirc};
@@ -16,9 +20,7 @@ use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
 use librespot_core::error::ErrorKind;
 use librespot_core::{Error, Session, SessionConfig};
-use librespot_playback::config::{
-    AudioFormat, Bitrate, NormalisationMethod, NormalisationType, PlayerConfig,
-};
+use librespot_playback::config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig};
 use librespot_playback::mixer::{self, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent};
 use log::{error, info, warn};
@@ -94,9 +96,18 @@ fn main() {
         libc::signal(libc::SIGUSR1, libc::SIG_IGN);
     }
     logger::init(args.verbosity);
+    if let Some(secs) = args.test_clicks {
+        std::process::exit(match clicks::run(&args, secs) {
+            Ok(()) => 0,
+            Err(e) => {
+                error!("test-clicks: {e}");
+                EXIT_OTHER
+            }
+        });
+    }
     if let Some(secs) = args.test_tone {
         std::process::exit(
-            match sink::test_tone(args.backend, args.device.clone(), secs) {
+            match sink::test_tone(args.backend, args.device.clone(), args.output_buffer, secs) {
                 Ok(()) => 0,
                 Err(e) => {
                     error!("test-tone: {e}");
@@ -313,10 +324,78 @@ fn run(args: Args) -> Result<(), Fail> {
     res
 }
 
+/// How often the player reports its position while a status socket is
+/// served (the clock corrects itself from these).
+const POSITION_INTERVAL: Duration = Duration::from_millis(250);
+
+/// CLOCK_MONOTONIC in nanoseconds (the clock NPLAY reads too).
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The position clock and its readers, fed with the player's events.
+pub struct Positions {
+    clock: clock::Clock,
+    timing: std::sync::Arc<pulse::Timing>,
+    server: Option<status::StatusServer>,
+}
+
+impl Positions {
+    pub fn new(args: &Args, timing: std::sync::Arc<pulse::Timing>) -> Result<Positions, Fail> {
+        let server = match &args.status_socket {
+            Some(p) => Some(status::StatusServer::bind(p).map_err(|e| fail(EXIT_OTHER, e))?),
+            None => None,
+        };
+        Ok(Positions {
+            clock: clock::Clock::default(),
+            timing,
+            server,
+        })
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub fn event(&mut self, ev: &PlayerEvent) {
+        let Some(server) = &self.server else { return };
+        let Some(e) = clock::Ev::from_player(ev) else {
+            return;
+        };
+        if self.clock.event(
+            &e,
+            monotonic_ns(),
+            self.timing.latency(),
+            self.timing.start_latency(),
+        ) {
+            server.publish(self.clock.status());
+        }
+    }
+
+    pub fn clock_event(&mut self, e: &clock::Ev) {
+        let Some(server) = &self.server else { return };
+        if self.clock.event(
+            e,
+            monotonic_ns(),
+            self.timing.latency(),
+            self.timing.start_latency(),
+        ) {
+            server.publish(self.clock.status());
+        }
+    }
+}
+
 /// The player settings: bitrate and volume normalisation.
 fn player_config(args: &Args) -> PlayerConfig {
     let d = PlayerConfig::default();
     PlayerConfig {
+        position_update_interval: args.status_socket.as_ref().map(|_| POSITION_INTERVAL),
         bitrate: Bitrate::from_str(&args.bitrate.to_string()).unwrap_or_default(),
         normalisation: args.normalisation,
         normalisation_type: match args.normalisation_type {
@@ -442,9 +521,12 @@ impl Engine {
         mark_asleep(self.cred_dir.as_deref(), false);
         let backend = self.args.backend;
         let device = self.args.device.clone();
+        let buffer = self.args.output_buffer;
+        let timing = pulse::Timing::new(buffer);
         // Fail fast on a build without the requested backend.
-        sink::Output::new(backend, device.clone(), AudioFormat::default())
+        sink::Output::new(backend, device.clone(), buffer, timing.clone())
             .map_err(|e| fail(EXIT_USAGE, e))?;
+        let mut positions = Positions::new(&self.args, timing.clone())?;
 
         let mut session = Session::new(self.session_config.clone(), self.cache.clone());
         let player = Player::new(
@@ -453,7 +535,7 @@ impl Engine {
             mixer.get_soft_volume(),
             move || {
                 Box::new(
-                    sink::Output::new(backend, device, AudioFormat::default())
+                    sink::Output::new(backend, device, buffer, timing)
                         .expect("audio backend checked at start"),
                 )
             },
@@ -554,6 +636,7 @@ impl Engine {
                     _ = sigusr1.recv() => {}
                     ev = events.recv() => match ev {
                         Some(ev) => {
+                            positions.event(&ev);
                             activity = activity_after(&ev, activity);
                             idle_since = Instant::now();
                         }
@@ -585,6 +668,7 @@ impl Engine {
                     player.stop();
                     session.shutdown();
                     drop(task);
+                    positions.clock_event(&clock::Ev::Stopped);
                     mark_asleep(self.cred_dir.as_deref(), true);
                     info!(
                         "asleep: no playback for {} s, Spotify connection closed · SIGUSR1 (play in NPLAY) wakes it",
@@ -682,17 +766,16 @@ impl Engine {
         mixer.set_volume(self.connect_config.initial_volume);
         let backend = self.args.backend;
         let device = self.args.device.clone();
+        let buffer = self.args.output_buffer;
+        let timing = pulse::Timing::new(buffer);
+        let mut positions = Positions::new(&self.args, timing.clone())?;
         let player_config = player_config(&self.args);
         println!("self-test: {}", normalisation_line(&self.args));
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || {
-                Box::new(
-                    sink::Output::new(backend, device, AudioFormat::default()).expect("backend"),
-                )
-            },
+            move || Box::new(sink::Output::new(backend, device, buffer, timing).expect("backend")),
         );
         let mut events = player.get_player_event_channel();
         let t1 = Instant::now();
@@ -702,12 +785,13 @@ impl Engine {
         let res = loop {
             tokio::select! {
                 ev = events.recv() => match ev {
-                    Some(PlayerEvent::Playing { .. }) => {
+                    Some(ev @ PlayerEvent::Playing { .. }) => {
+                        positions.event(&ev);
                         println!("self-test: playing after {} ms", t1.elapsed().as_millis());
                         break Ok(());
                     }
                     Some(PlayerEvent::Unavailable { .. }) => break Err(fail(EXIT_OTHER, "self-test: track unavailable")),
-                    Some(_) => {}
+                    Some(ev) => positions.event(&ev),
                     None => break Err(fail(EXIT_OTHER, "self-test: player stopped")),
                 },
                 _ = &mut deadline => break Err(fail(EXIT_OTHER, "self-test: no playback within 20 s")),
@@ -720,6 +804,7 @@ impl Engine {
                 tokio::select! {
                     _ = &mut end => break,
                     ev = events.recv() => match ev {
+                        Some(ev) if positions.wanted() && !matches!(ev, PlayerEvent::Paused { .. } | PlayerEvent::EndOfTrack { .. }) => positions.event(&ev),
                         Some(PlayerEvent::Paused { .. }) => {
                             player.stop();
                             session.shutdown();

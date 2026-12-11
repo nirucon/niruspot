@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 (2026-12-11)
+
+- **The heard position.** `--status-socket PATH` serves the receiver's state,
+  track and position as JSON lines on a Unix socket (mode 0600, same user
+  only): the position as it is heard, corrected by the measured output
+  latency, also right after a seek, a pause, a resume and a gapless change
+  of track. NPLAY 2.3 shows it instead of the Web API's position. Protocol
+  and rules: docs/STATUS.md. In a private PipeWire the position matches the
+  clicks reaching the null sink within 2 to 3 ms on average (at most 20 ms,
+  on the first click after a start); librespot's own position was 125 ms
+  ahead of what was heard.
+- **A 40 ms output buffer.** NIRUSPOT has its own PulseAudio output (the
+  same libpulse as before) and asks for a 40 ms buffer with a 10 ms refill
+  instead of the server's default (about 145 ms, and a 105 ms PipeWire
+  quantum that also made the rest of the audio graph, visualisers included,
+  run in 105 ms blocks). `--output-buffer MS` (10 to 500; 0 = the server's
+  default) changes it; NPLAY's `spotify_local_output_buffer`. No dropouts in
+  the null-sink tone test, also with every core busy (docs/LATENCY.md).
+- `--test-clicks SECONDS`: a click track with a seek, a pause, a resume and
+  a gapless track change through the real output and position clock, for
+  `tests/position-sync.sh` (no login).
+- The ALSA fallback is unchanged and serves positions without a latency
+  correction (`latency_ms` 0).
+
 ## 0.2.0 (2026-12-10)
 
 - Volume normalisation is on by default: Spotify's loudness data evens out

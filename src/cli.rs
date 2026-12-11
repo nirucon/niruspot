@@ -56,6 +56,13 @@ pub struct Args {
     pub idle_sleep: u64,
     /// `--check-login`: log in once with the cached credentials and exit.
     pub check_login: bool,
+    /// The pulse output buffer in milliseconds (0 = the server's default).
+    pub output_buffer: u32,
+    /// `--status-socket PATH`: the heard position as JSON lines.
+    pub status_socket: Option<PathBuf>,
+    /// `--test-clicks SECONDS`: a click track with scripted seeks, a pause
+    /// and a track change through the output and the position clock.
+    pub test_clicks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +111,9 @@ impl Default for Args {
             normalisation_threshold: -2.0,
             idle_sleep: IDLE_SLEEP_DEFAULT,
             check_login: false,
+            output_buffer: crate::pulse::DEFAULT_BUFFER_MS,
+            status_socket: None,
+            test_clicks: None,
         }
     }
 }
@@ -185,6 +195,11 @@ Usage: niruspot [OPTIONS]
                               without playback (default 600, 0 = never); the
                               device leaves Spotify's list until SIGUSR1 wakes
                               it (NPLAY does that when you press play)
+      --output-buffer MS      pulse output buffer, 10 to 500 ms (default 40;
+                              0 = the server's default, as librespot)
+      --status-socket PATH    serve the heard position (state, track,
+                              position, output latency) as JSON lines on a
+                              Unix socket, mode 0600 (NPLAY uses it)
   -j, --enable-oauth          sign in with OAuth when no credentials are cached
                               (prints \"Browse to: URL\"; never opens a browser)
   -K, --oauth-port PORT       local OAuth redirect port (default 5588)
@@ -195,6 +210,10 @@ Usage: niruspot [OPTIONS]
       --self-test-seconds N   how long the self-test plays (default 8)
       --test-tone SECONDS     play a quiet 440 Hz tone through the audio output
                               (no Spotify login) and exit
+      --test-clicks SECONDS   play a click track (a click every second, with a
+                              seek, a pause and a track change) through the
+                              output and the position clock, no login; with
+                              --status-socket, for timing measurements
       --check-login           log in once with the cached credentials (no
                               Connect device, nothing written) and exit: 0 ok,
                               3 rejected, 1 Spotify unreachable
@@ -233,6 +252,9 @@ fn spec(long: &str) -> Option<(&'static str, bool)> {
         ("normalisation-threshold", "", true),
         ("idle-sleep", "", true),
         ("check-login", "", false),
+        ("output-buffer", "", true),
+        ("status-socket", "", true),
+        ("test-clicks", "", true),
         ("quiet", "q", false),
         ("verbose", "v", false),
         ("version", "V", false),
@@ -376,6 +398,19 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Command, String>
                 _ => return Err(format!("invalid --idle-sleep '{v}' (seconds, 0 = never)")),
             },
             "check-login" => a.check_login = true,
+            "output-buffer" => match v.trim().parse::<u32>() {
+                Ok(n) if n == 0 || (10..=500).contains(&n) => a.output_buffer = n,
+                _ => {
+                    return Err(format!(
+                        "invalid --output-buffer '{v}' (10 to 500 ms, 0 = server default)"
+                    ))
+                }
+            },
+            "status-socket" => a.status_socket = Some(nonempty_path("status-socket", &v)?),
+            "test-clicks" => match v.parse::<u64>() {
+                Ok(n) if (5..=120).contains(&n) => a.test_clicks = Some(n),
+                _ => return Err(format!("invalid --test-clicks '{v}' (5 to 120 seconds)")),
+            },
             "enable-audio-cache" => a.audio_cache = true,
             "disable-audio-cache" => a.audio_cache = false,
             "quiet" => a.verbosity = Verbosity::Quiet,
@@ -577,6 +612,33 @@ mod tests {
             .unwrap_err()
             .contains("0 = never"));
         assert!(run(&["--check-login"]).check_login);
+    }
+
+    #[test]
+    fn output_buffer_and_status_socket() {
+        let a = run(&[]);
+        assert_eq!(a.output_buffer, 40);
+        assert!(a.status_socket.is_none());
+        let a = run(&[
+            "--output-buffer",
+            "80",
+            "--status-socket=/r/s.sock",
+            "--test-clicks",
+            "20",
+        ]);
+        assert_eq!(a.output_buffer, 80);
+        assert_eq!(
+            a.status_socket.as_deref(),
+            Some(std::path::Path::new("/r/s.sock"))
+        );
+        assert_eq!(a.test_clicks, Some(20));
+        assert_eq!(run(&["--output-buffer", "0"]).output_buffer, 0);
+        assert!(p(&["--output-buffer", "5"])
+            .unwrap_err()
+            .contains("10 to 500"));
+        assert!(p(&["--status-socket", ""])
+            .unwrap_err()
+            .contains("must not be empty"));
     }
 
     #[test]

@@ -67,7 +67,13 @@ niruspot --name "NPLAY othala" --device-type computer --bitrate 320 \
 Spotify Connect device and a NIRULINK handoff can move playback between
 them.)
 
-and controls playback through the Spotify Web API. The first time, NPLAY's
+and controls playback through the Spotify Web API. NPLAY 2.3 adds
+`--status-socket` (in its private runtime directory) and `--output-buffer 40`
+when NIRUSPOT is 0.3.0 or newer: it then shows the position the receiver
+reports, which is what you hear, rather than the Web API's (see
+[docs/STATUS.md](docs/STATUS.md)).
+
+The first time, NPLAY's
 Spotify → Local playback → AUTHORIZE adds `--enable-oauth`: NIRUSPOT prints
 `Browse to: https://accounts.spotify.com/authorize?...`, NPLAY opens that page,
 and after your consent the reusable credentials are cached in
@@ -95,12 +101,19 @@ before keep working unchanged, and the device id is the same as librespot's
     --normalisation-threshold DBFS               (dynamic only, default -2)
     --idle-sleep SECONDS        sleep after this long without playback
                                 (default 600, 0 = never); SIGUSR1 wakes it
+    --output-buffer MS          pulse output buffer, 10 to 500 ms (default 40;
+                                0 = the server's default, as librespot)
+    --status-socket PATH        the heard position as JSON lines on a Unix
+                                socket, mode 0600 (docs/STATUS.md)
 -j, --enable-oauth          sign in with OAuth when no credentials are cached
 -K, --oauth-port PORT       local OAuth redirect port (default 5588)
     --enable-audio-cache    keep downloaded audio under CACHE/files
     --self-test TRACK       log in, play the first seconds of TRACK without
                             Spotify Connect (no other device is taken over)
     --test-tone SECONDS     play a quiet 440 Hz tone (no Spotify login)
+    --test-clicks SECONDS   a click track with a seek, a pause and a track
+                            change through the output and the position
+                            clock (no login; timing measurements)
     --check-login           sign in once with the cached login (no Connect
                             device, nothing written) and exit 0, 3 or 1
 -q, --quiet / -v, --verbose
@@ -118,6 +131,18 @@ nothing grows on disk.
 Exit status: 0 clean stop (SIGTERM, SIGINT), 1 other errors, 2 usage,
 3 Spotify needs a new authorization (no or rejected credentials, or no
 Premium).
+
+## Position and latency
+
+The audio goes to PulseAudio or PipeWire-pulse through NIRUSPOT's own output
+with a 40 ms buffer (librespot's asks for the server's default: about 145 ms
+plus a 105 ms node latency on PipeWire, which also makes the whole audio graph
+run in 105 ms blocks). After every write it measures how long the newest
+sample takes to be heard, and the position it serves on `--status-socket`
+is corrected by that: within a few milliseconds of what reaches the sink,
+also right after a seek, a pause, a resume and a change of track.
+[docs/LATENCY.md](docs/LATENCY.md) has the measurements; `--output-buffer`
+changes the buffer (NPLAY: `spotify_local_output_buffer`).
 
 ## Volume normalisation
 
@@ -194,6 +219,12 @@ tests/cli-compat.sh target/release/niruspot # NPLAY's argv, OAuth URL, offline
 tests/alsa-fallback.sh target/release/niruspot
 tests/null-sink.sh target/release/niruspot  # private PipeWire + null sink,
                                             # checks that audio arrived
+tests/position-sync.sh target/release/niruspot [BUFFER_MS]
+                                            # private PipeWire: clicks heard on
+                                            # the null sink against the status
+                                            # socket's position (fails > 100 ms)
+tests/position-sync.sh target/release/niruspot --tone [BUFFER_MS]
+                                            # dropouts of a 20 s tone
 tests/e2e-niruamp.sh niruspot nplay niruamp # NIRUAMP -> NPLAY -> NIRUSPOT in a
                                             # private Xvfb: engine found,
                                             # AUTHORIZE opens the consent URL,

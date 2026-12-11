@@ -1,6 +1,6 @@
 [package]
 name = "niruspot"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A lean Spotify Connect receiver for NPLAY, built on the librespot crates"
@@ -16,7 +16,10 @@ alsa = ["librespot-playback/alsa-backend"]
 [dependencies]
 librespot-core = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-connect = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-playback = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots", "pulseaudio-backend"] }
+librespot-playback = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# NIRUSPOT's own pulse output (small buffer, measured latency): src/pulse.rs.
+libpulse-binding = { version = "2", default-features = false }
+libpulse-simple-binding = { version = "2", default-features = false }
 librespot-oauth = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 log = "0.4"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }

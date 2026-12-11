@@ -1,17 +1,30 @@
 //! Audio output: PulseAudio (also PipeWire-pulse) first, ALSA as the fallback
 //! when no pulse server answers. The choice is made again at every start, so
 //! a pulse server that comes back is used from the next track or resume.
+//!
+//! The pulse output is NIRUSPOT's own (`pulse.rs`: a small buffer and the
+//! measured latency); ALSA is librespot's sink, whose latency is not known.
 
 use crate::cli::Backend;
+use crate::pulse::{PulseSink, Timing};
 use librespot_playback::audio_backend::{self, Sink, SinkBuilder, SinkError, SinkResult};
 use librespot_playback::config::AudioFormat;
 use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+enum Candidate {
+    Pulse,
+    Librespot(SinkBuilder),
+}
 
 pub struct Output {
-    candidates: Vec<(&'static str, SinkBuilder)>,
+    candidates: Vec<(&'static str, Candidate)>,
     device: Option<String>,
     format: AudioFormat,
+    buffer_ms: u32,
+    timing: Arc<Timing>,
     active: Option<(&'static str, Box<dyn Sink>)>,
     last_error: Option<String>,
 }
@@ -32,11 +45,15 @@ impl Output {
     pub fn new(
         backend: Backend,
         device: Option<String>,
-        format: AudioFormat,
+        buffer_ms: u32,
+        timing: Arc<Timing>,
     ) -> Result<Output, String> {
         let candidates: Vec<_> = order(backend)
             .into_iter()
-            .filter_map(|n| audio_backend::find(Some(n.to_string())).map(|b| (n, b)))
+            .filter_map(|n| match n {
+                "pulseaudio" => Some((n, Candidate::Pulse)),
+                _ => audio_backend::find(Some(n.to_string())).map(|b| (n, Candidate::Librespot(b))),
+            })
             .collect();
         if candidates.is_empty() {
             return Err(match backend {
@@ -49,7 +66,9 @@ impl Output {
         Ok(Output {
             candidates,
             device,
-            format,
+            format: AudioFormat::default(),
+            buffer_ms,
+            timing,
             active: None,
             last_error: None,
         })
@@ -62,11 +81,20 @@ impl Sink for Output {
             return s.start();
         }
         let mut errors = Vec::new();
-        for (i, (name, build)) in self.candidates.iter().enumerate() {
+        for (i, (name, cand)) in self.candidates.iter().enumerate() {
             // A pulse sink name is not an ALSA PCM name: the device only goes
             // to the first (preferred) backend.
             let dev = if i == 0 { self.device.clone() } else { None };
-            let mut sink = build(dev, self.format);
+            let mut sink: Box<dyn Sink> = match cand {
+                Candidate::Pulse => {
+                    Box::new(PulseSink::new(dev, self.buffer_ms, self.timing.clone()))
+                }
+                Candidate::Librespot(build) => {
+                    // Its latency is not measured: the clock goes uncorrected.
+                    self.timing.set_latency(None);
+                    build(dev, self.format)
+                }
+            };
             match sink.start() {
                 Ok(()) => {
                     if i > 0 {
@@ -109,18 +137,26 @@ impl Sink for Output {
 }
 
 /// `--test-tone`: a quiet 440 Hz tone through the same output path as music.
-pub fn test_tone(backend: Backend, device: Option<String>, secs: u64) -> Result<(), String> {
+pub fn test_tone(
+    backend: Backend,
+    device: Option<String>,
+    buffer_ms: u32,
+    secs: u64,
+) -> Result<(), String> {
     use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
-    let mut out = Output::new(backend, device, AudioFormat::default())?;
+    let mut out = Output::new(backend, device, buffer_ms, Timing::new(buffer_ms))?;
     out.start().map_err(|e| e.to_string())?;
     let used = out.active.as_ref().map(|(n, _)| *n).unwrap_or("?");
     println!("test-tone: {secs} s through {used}");
     let mut conv = Converter::new(None);
-    let chunk = (SAMPLE_RATE / 10) as usize; // 100 ms
+    // Packets of 1024 frames, as the Vorbis decoder delivers them.
+    let chunk = 1024usize;
+    let total = secs * SAMPLE_RATE as u64;
     let mut n: u64 = 0;
-    for _ in 0..secs * 10 {
-        let mut v = Vec::with_capacity(chunk * NUM_CHANNELS as usize);
-        for _ in 0..chunk {
+    while n < total {
+        let len = chunk.min((total - n) as usize);
+        let mut v = Vec::with_capacity(len * NUM_CHANNELS as usize);
+        for _ in 0..len {
             let x =
                 0.2 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / SAMPLE_RATE as f64).sin();
             n += 1;
@@ -152,7 +188,6 @@ mod tests {
 
     #[test]
     fn backends_are_compiled_in() {
-        assert!(audio_backend::find(Some("pulseaudio".into())).is_some());
-        assert!(Output::new(Backend::Pulse, None, AudioFormat::default()).is_ok());
+        assert!(Output::new(Backend::Pulse, None, 40, Timing::new(40)).is_ok());
     }
 }
